@@ -437,8 +437,22 @@ async function ntfyPublish(seq, unix, title, message) {
   if (!r.ok) throw new Error(`通知の予約に失敗 (${r.status}): ${await r.text()}`);
 }
 
+// 取り消し：事前確認が不要な GET /<topic>/<seq>/delete を優先し、だめなら DELETE を試す
+// 戻り値: true=成功確認 / 'unknown'=送信はしたが結果を読めない / false=失敗
 async function ntfyCancel(seq) {
   if (!S.settings.ntfyTopic) return false;
+  try {
+    const r = await fetch(topicUrl(seq) + '/delete');
+    if (r.ok) return true;
+  } catch {
+    // CORSで応答を読めない場合：no-corsで送れば、サーバー側では処理される
+    try {
+      await fetch(topicUrl(seq) + '/delete', { mode: 'no-cors' });
+      return 'unknown';
+    } catch {
+      // 通信自体ができない
+    }
+  }
   try {
     const r = await fetch(topicUrl(seq), { method: 'DELETE' });
     return r.ok;
@@ -453,7 +467,7 @@ async function rescheduleNotifications() {
   const p = todayPlan();
   let failed = 0;
   for (const seq of p.notifs || []) {
-    if (!(await ntfyCancel(seq))) failed++;
+    if ((await ntfyCancel(seq)) === false) failed++;
   }
   p.notifs = [];
   if (!s.ntfyTopic) return failed;
@@ -490,14 +504,40 @@ function genTopic() {
     'dp-' + [...a].map((x) => x.toString(16).padStart(2, '0')).join('');
 }
 
+// 診断用テスト：テスト1は対照（必ず届く）、テスト2はDELETEで、テスト3はGET /deleteで取り消す
 async function testNotify() {
   if (!S.settings.ntfyTopic) throw new Error('トピック名を入力して「設定を保存」を押してください');
   const now = Math.floor(Date.now() / 1000);
   const base = Date.now().toString(36);
-  await ntfyPublish(`dp${base}a`, now + 15, 'テスト1', '15秒後に届けば予約は成功');
-  await ntfyPublish(`dp${base}b`, now + 40, 'テスト2', 'これが届いたら取り消しが効いていません');
-  const ok = await ntfyCancel(`dp${base}b`);
-  alert(`予約しました。取り消しリクエスト: ${ok ? '成功' : '失敗'}\n約15秒後に「テスト1」だけが届けば正常です`);
+  const s1 = `dp${base}a`;
+  const s2 = `dp${base}b`;
+  const s3 = `dp${base}c`;
+  await ntfyPublish(s1, now + 15, 'テスト1', '15秒後に届けば予約は成功');
+  await ntfyPublish(s2, now + 45, 'テスト2', 'DELETEでの取り消しが効いていません');
+  await ntfyPublish(s3, now + 45, 'テスト3', 'GET /deleteでの取り消しが効いていません');
+
+  let r2;
+  try {
+    const r = await fetch(topicUrl(s2), { method: 'DELETE' });
+    r2 = `HTTP ${r.status}`;
+  } catch (e) {
+    r2 = '送信不可（CORSの可能性）';
+  }
+
+  let r3;
+  try {
+    const r = await fetch(topicUrl(s3) + '/delete');
+    r3 = `HTTP ${r.status}`;
+  } catch {
+    try {
+      await fetch(topicUrl(s3) + '/delete', { mode: 'no-cors' });
+      r3 = '送信済み（応答は読めない）';
+    } catch {
+      r3 = '送信不可';
+    }
+  }
+
+  alert(`DELETE: ${r2}\nGET /delete: ${r3}\n\n約15秒後に「テスト1」だけが届けば、新しい方式は正常です`);
 }
 
 // ---------- 実績記録 ----------
