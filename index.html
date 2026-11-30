@@ -4,6 +4,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#3b5bdb">
   <title>DayPlanner</title>
   <style>
     body { font-family: system-ui; margin: 0; padding: 12px 12px 80px; background: #f5f6f8; color: #222; }
@@ -18,6 +19,7 @@
     .t-event { color: #c92a2a; font-weight: 600; }
     .warn { color: #c92a2a; font-size: 14px; }
     .muted { color: #777; font-size: 13px; }
+    hr { border: none; border-top: 1px solid #ddd; margin: 14px 0; }
     nav { position: fixed; bottom: 0; left: 0; right: 0; display: flex; background: #fff; border-top: 1px solid #ddd; }
     nav button { flex: 1; margin: 0; border-radius: 0; background: #fff; color: #333; padding: 14px 0; }
     nav button.on { color: #3b5bdb; font-weight: 700; }
@@ -58,6 +60,7 @@
   <section id="tab-settings">
     <h2>設定</h2>
     <div class="card">
+      <b>AI</b>
       <label>AIの呼び出し方</label>
       <select id="s-provider">
         <option value="manual">手動（天秤AIなどにコピー＆ペースト）</option>
@@ -65,15 +68,28 @@
       </select>
       <label>Gemini APIキー（手動モードでは不要）</label>
       <input id="s-key" type="password">
-      <label>モデル名（AI Studioで無料枠対象のモデルIDを確認）</label>
+      <label>モデル名（AI Studioで確認したモデルID）</label>
       <input id="s-model">
+      <hr>
+      <b>生活リズム</b>
       <label>標準の起床時刻</label>
       <input id="s-wake" type="time">
       <label>就寝時刻（24:00まで）</label>
       <input id="s-sleep" placeholder="24:00">
       <label>恒常的な好み・ルール</label>
       <textarea id="s-prefs" rows="4" placeholder="例: 90分作業+15分休憩が合う。21時以降は重い計算をしない。"></textarea>
-      <button onclick="saveSettings()">保存</button>
+      <hr>
+      <b>通知（ntfy）</b>
+      <label>トピック名（推測されない長い文字列にする）</label>
+      <input id="s-topic" placeholder="空欄なら通知しない">
+      <button class="sub" onclick="genTopic()">ランダムに生成</button>
+      <label>何分前に通知するか（0なら開始時刻ちょうど）</label>
+      <input id="s-lead" type="number" min="0" placeholder="5">
+      <label>実績記録のリマインド時刻（空欄なら通知しない）</label>
+      <input id="s-night" type="time">
+      <hr>
+      <button onclick="saveSettings()">設定を保存</button>
+      <button class="sub" onclick="run(testNotify)">通知テスト</button>
     </div>
     <div class="card">
       <b>長期メモリ</b>
@@ -106,13 +122,31 @@
 <script>
 const KEY = 'dayplanner_v1';
 const DEFAULT = {
-  settings: { provider: 'manual', apiKey: '', model: '', wake: '07:00', sleep: '24:00', prefs: '' },
+  settings: {
+    provider: 'manual',
+    apiKey: '',
+    model: '',
+    wake: '07:00',
+    sleep: '24:00',
+    prefs: '',
+    ntfyTopic: '',
+    ntfyLead: 5,
+    ntfyNight: '22:30'
+  },
   tasks: [],
   plans: {},
   logs: {},
   memory: []
 };
-let S = JSON.parse(localStorage.getItem(KEY) || 'null') || structuredClone(DEFAULT);
+
+// 古いバージョンの保存データにも、新しい設定項目の既定値を補う
+function load() {
+  const base = structuredClone(DEFAULT);
+  const raw = JSON.parse(localStorage.getItem(KEY) || 'null');
+  if (!raw) return base;
+  return { ...base, ...raw, settings: { ...base.settings, ...(raw.settings || {}) } };
+}
+let S = load();
 const save = () => localStorage.setItem(KEY, JSON.stringify(S));
 
 // ---------- ユーティリティ ----------
@@ -133,7 +167,7 @@ const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({
 const uid = () => 't' + Date.now().toString(36) + Math.random().toString(36).slice(2, 5);
 const todayPlan = () => {
   const t = todayStr();
-  if (!S.plans[t]) S.plans[t] = { start_time: null, events: [], todos: [], blocks: [], requests: [] };
+  if (!S.plans[t]) S.plans[t] = { start_time: null, events: [], todos: [], blocks: [], requests: [], notifs: [] };
   return S.plans[t];
 };
 
@@ -241,7 +275,7 @@ async function ingest() {
   p.events.push(...(r.events || []));
   p.todos.push(...(r.todos || []));
   for (const k of r.tasks || []) {
-    const ex = S.tasks.find((x) => x.id === k.match_id);
+    const ex = k.match_id ? S.tasks.find((x) => x.id === k.match_id) : null;
     if (ex) {
       if (k.deadline) ex.deadline = k.deadline;
     } else {
@@ -254,8 +288,9 @@ async function ingest() {
   alert('取り込みました。「タスク」タブで締切を確認してから②へ');
 }
 
-function resetToday() {
-  if (!confirm('今日の固定予定・用事・計画を消去しますか？（タスクは残ります）')) return;
+async function resetToday() {
+  if (!confirm('今日の固定予定・用事・計画と、予約済みの通知を消去しますか？（タスクは残ります）')) return;
+  for (const seq of todayPlan().notifs || []) await ntfyCancel(seq);
   delete S.plans[todayStr()];
   save();
   renderAll();
@@ -266,13 +301,12 @@ function stats(days = 14) {
   let planned = 0;
   let actual = 0;
   const rows = [];
-  for (const [date, plan] of Object.entries(S.plans).sort()) {
+  for (const [date, log] of Object.entries(S.logs).sort()) {
     if (date >= todayStr() || -daysLeft(date) > days) continue;
-    const log = S.logs[date];
-    if (!log) continue;
+    const blocks = log.blocks || S.plans[date]?.blocks || [];
     let p = 0;
     let a = 0;
-    plan.blocks.forEach((b, i) => {
+    blocks.forEach((b, i) => {
       if (b.type !== 'task') return;
       p += toMin(b.end) - toMin(b.start);
       a += Number(log.actual?.[i] || 0);
@@ -315,6 +349,7 @@ const PLAN_SYSTEM = `あなたは学生のスケジュールプランナー。�
 - ブロック同士を重複させない
 - start_timeからsleepの範囲に収める
 - 食事と休憩を入れる
+- taskブロックには必ず対応するopen_tasksのidをtask_idに入れる
 方針:
 - 締切が近く残り時間が多いタスクを優先する（余裕 = days_left × 1日に作業できる時間 − remaining_min が小さい順）
 - execution_ratio_recentが1未満なら、その比率を考慮して計画を過密にしない
@@ -360,6 +395,14 @@ async function makePlan(request) {
         document.getElementById('req').value = '';
       }
       save();
+      // 通知に失敗しても計画は保存済みなので、警告として表示するだけにする
+      try {
+        const failed = await rescheduleNotifications();
+        if (failed) p.warnings.push(`[通知] 古い予約の取り消しに${failed}件失敗（変更前の通知が届く可能性あり）`);
+      } catch (e) {
+        p.warnings.push('[通知] ' + e.message);
+      }
+      save();
       return;
     }
     msgs.push(
@@ -369,14 +412,104 @@ async function makePlan(request) {
   }
 }
 
+// ---------- 通知（ntfy） ----------
+const NTFY = 'https://ntfy.sh';
+
+function atUnix(hhmm, date = todayStr()) {
+  const [h, m] = String(hhmm).split(':').map(Number);
+  const d = new Date(date + 'T00:00');
+  d.setHours(h, m, 0, 0); // 24:00 は翌日0:00として扱われる
+  return Math.floor(d.getTime() / 1000);
+}
+
+function topicUrl(seq) {
+  return `${NTFY}/${encodeURIComponent(S.settings.ntfyTopic)}/${seq}`;
+}
+
+async function ntfyPublish(seq, unix, title, message) {
+  const q = new URLSearchParams({
+    title,
+    delay: String(unix),
+    tags: 'calendar',
+    click: location.origin + location.pathname
+  });
+  const r = await fetch(topicUrl(seq) + '?' + q, { method: 'POST', body: message });
+  if (!r.ok) throw new Error(`通知の予約に失敗 (${r.status}): ${await r.text()}`);
+}
+
+async function ntfyCancel(seq) {
+  if (!S.settings.ntfyTopic) return false;
+  try {
+    const r = await fetch(topicUrl(seq), { method: 'DELETE' });
+    return r.ok;
+  } catch {
+    return false;
+  }
+}
+
+// 古い予約をすべて取り消してから、現在の計画で予約し直す。戻り値は取り消しに失敗した件数
+async function rescheduleNotifications() {
+  const s = S.settings;
+  const p = todayPlan();
+  let failed = 0;
+  for (const seq of p.notifs || []) {
+    if (!(await ntfyCancel(seq))) failed++;
+  }
+  p.notifs = [];
+  if (!s.ntfyTopic) return failed;
+
+  const now = Math.floor(Date.now() / 1000);
+  const lead = Number(s.ntfyLead || 0) * 60;
+  const items = p.blocks
+    .filter((b) => ['task', 'event', 'todo'].includes(b.type))
+    .map((b) => ({
+      at: atUnix(b.start) - lead,
+      title: `${b.start} ${b.title}`,
+      msg: `${b.start}–${b.end} ${b.title}`
+    }));
+  if (s.ntfyNight) {
+    items.push({ at: atUnix(s.ntfyNight), title: '実績を記録', msg: '今日の実績を「記録」タブに入力してください' });
+  }
+
+  const base = Date.now().toString(36);
+  let i = 0;
+  for (const it of items) {
+    if (it.at < now + 15) continue; // 過去の時刻と、最短予約時間(10秒)未満は除外
+    const seq = `dp${base}${i++}`;
+    await ntfyPublish(seq, it.at, it.title, it.msg);
+    p.notifs.push(seq);
+    save(); // 途中で失敗しても、予約済みの分は次回取り消せるようにする
+  }
+  return failed;
+}
+
+function genTopic() {
+  const a = new Uint8Array(12);
+  crypto.getRandomValues(a);
+  document.getElementById('s-topic').value =
+    'dp-' + [...a].map((x) => x.toString(16).padStart(2, '0')).join('');
+}
+
+async function testNotify() {
+  if (!S.settings.ntfyTopic) throw new Error('トピック名を入力して「設定を保存」を押してください');
+  const now = Math.floor(Date.now() / 1000);
+  const base = Date.now().toString(36);
+  await ntfyPublish(`dp${base}a`, now + 15, 'テスト1', '15秒後に届けば予約は成功');
+  await ntfyPublish(`dp${base}b`, now + 40, 'テスト2', 'これが届いたら取り消しが効いていません');
+  const ok = await ntfyCancel(`dp${base}b`);
+  alert(`予約しました。取り消しリクエスト: ${ok ? '成功' : '失敗'}\n約15秒後に「テスト1」だけが届けば正常です`);
+}
+
 // ---------- 実績記録 ----------
 function saveLog() {
   const t = todayStr();
   const p = todayPlan();
   const prev = S.logs[t];
+  // 再保存時は、前回記録した時点の計画を使って差し引きを元に戻す
   if (prev?.applied) {
-    for (const [i, m] of Object.entries(prev.actual)) {
-      const task = S.tasks.find((x) => x.id === p.blocks[i]?.task_id);
+    const prevBlocks = prev.blocks || p.blocks;
+    for (const [i, m] of Object.entries(prev.actual || {})) {
+      const task = S.tasks.find((x) => x.id === prevBlocks[i]?.task_id);
       if (task) task.remaining += Number(m);
     }
   }
@@ -389,7 +522,12 @@ function saveLog() {
     const task = S.tasks.find((x) => x.id === p.blocks[i]?.task_id);
     if (task) task.remaining = Math.max(0, task.remaining - m);
   }
-  S.logs[t] = { actual, note: document.getElementById('log-note').value, applied: true };
+  S.logs[t] = {
+    actual,
+    blocks: structuredClone(p.blocks),
+    note: document.getElementById('log-note').value,
+    applied: true
+  };
   save();
   renderAll();
   alert('保存しました');
@@ -399,7 +537,8 @@ function saveLog() {
 function renderPlan() {
   const p = todayPlan();
   document.getElementById('today-info').innerHTML =
-    `固定予定 ${p.events.length}件: ` + p.events.map((e) => esc(`${e.start}-${e.end} ${e.title}`)).join(' / ');
+    `固定予定 ${p.events.length}件: ` + p.events.map((e) => esc(`${e.start}-${e.end} ${e.title}`)).join(' / ')
+    + ` ｜ 通知予約 ${(p.notifs || []).length}件`;
   const el = document.getElementById('plan');
   if (!p.blocks.length) {
     el.innerHTML = '<span class="muted">まだ計画がありません</span>';
@@ -431,10 +570,17 @@ function renderTasks() {
 function renderLog() {
   const p = todayPlan();
   const log = S.logs[todayStr()];
+  // 記録済みの値は、記録時と同じブロックの場合だけ初期値に使う
+  const recorded = (i, b) => {
+    if (!log || log.actual?.[i] == null) return null;
+    const lb = log.blocks?.[i];
+    if (log.blocks && !(lb && lb.start === b.start && lb.title === b.title)) return null;
+    return log.actual[i];
+  };
   const rows = p.blocks.map((b, i) => b.type === 'task' ? `
     <div class="blk"><span class="time">${esc(b.start)}–${esc(b.end)}</span>
     <span style="flex:1">${esc(b.title)}</span>
-    <input id="act-${i}" type="number" style="width:80px" value="${log?.actual?.[i] ?? toMin(b.end) - toMin(b.start)}">分</div>` : '').join('');
+    <input id="act-${i}" type="number" style="width:80px" value="${recorded(i, b) ?? toMin(b.end) - toMin(b.start)}">分</div>` : '').join('');
   document.getElementById('log').innerHTML = (rows || '<span class="muted">今日のタスクブロックはありません</span>')
     + `<textarea id="log-note" rows="2" placeholder="所感（例: 午後は眠くて進まなかった）">${esc(log?.note || '')}</textarea>
        <button onclick="saveLog()">実績を保存</button>`;
@@ -448,6 +594,9 @@ function renderSettings() {
   document.getElementById('s-wake').value = s.wake;
   document.getElementById('s-sleep').value = s.sleep;
   document.getElementById('s-prefs').value = s.prefs;
+  document.getElementById('s-topic').value = s.ntfyTopic || '';
+  document.getElementById('s-lead').value = s.ntfyLead ?? 5;
+  document.getElementById('s-night').value = s.ntfyNight || '';
   document.getElementById('memory').innerHTML = S.memory.map((m, i) =>
     `<div class="blk"><span style="flex:1">${esc(m)}</span><button class="sub" onclick="delMem(${i})">×</button></div>`
   ).join('') || '<span class="muted">なし</span>';
@@ -467,34 +616,43 @@ function tab(name, btn) {
   document.getElementById('tab-' + name).classList.add('on');
   btn.classList.add('on');
 }
+
 function saveSettings() {
+  const lead = document.getElementById('s-lead').value;
   S.settings = {
     provider: document.getElementById('s-provider').value,
     apiKey: document.getElementById('s-key').value.trim(),
     model: document.getElementById('s-model').value.trim(),
     wake: document.getElementById('s-wake').value || '07:00',
     sleep: document.getElementById('s-sleep').value || '24:00',
-    prefs: document.getElementById('s-prefs').value
+    prefs: document.getElementById('s-prefs').value,
+    ntfyTopic: document.getElementById('s-topic').value.trim(),
+    ntfyLead: lead === '' ? 5 : Number(lead),
+    ntfyNight: document.getElementById('s-night').value
   };
   save();
   alert('保存しました');
 }
+
 function setField(id, key, value) {
   S.tasks.find((x) => x.id === id)[key] = value;
   save();
   renderAll();
 }
+
 function delTask(id) {
   if (!confirm('削除しますか？')) return;
   S.tasks = S.tasks.filter((x) => x.id !== id);
   save();
   renderAll();
 }
+
 function delMem(i) {
   S.memory.splice(i, 1);
   save();
   renderAll();
 }
+
 function exportData() {
   const copy = structuredClone(S);
   copy.settings.apiKey = '';
@@ -503,12 +661,23 @@ function exportData() {
   a.download = `dayplanner_${todayStr()}.json`;
   a.click();
 }
+
 function importData(input) {
   const f = input.files[0];
   if (!f) return;
   f.text().then((t) => {
+    let raw;
+    try {
+      raw = JSON.parse(t);
+      if (!raw || !Array.isArray(raw.tasks) || typeof raw.plans !== 'object') throw new Error();
+    } catch {
+      alert('バックアップファイルの形式が正しくありません');
+      return;
+    }
+    if (!confirm('現在のデータを上書きして復元しますか？')) return;
     const key = S.settings.apiKey;
-    S = JSON.parse(t);
+    localStorage.setItem(KEY, JSON.stringify(raw));
+    S = load();
     S.settings.apiKey = key;
     save();
     renderAll();
